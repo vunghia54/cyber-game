@@ -1,3 +1,4 @@
+<?php date_default_timezone_set('Asia/Ho_Chi_Minh'); ?>
 <!DOCTYPE html>
 <html lang="vi">
 <head>
@@ -78,7 +79,7 @@
             <div class="form-grid-2">
                 <div class="field-row" style="flex-direction: column; align-items: flex-start; gap: 6px; margin-bottom: 14px;">
                     <label class="field-label" style="width: 100%;">Ngày sinh (*):</label>
-                    <input type="date" id="regBirthday" class="form-control" value="2004-01-01" max="<?= date('Y-m-d') ?>" required>
+                    <input type="date" id="regBirthday" class="form-control" value="2004-01-01" min="1900-01-01" max="<?= date('Y-m-d') ?>" required>
                 </div>
                 <div class="field-row" style="flex-direction: column; align-items: flex-start; gap: 6px; margin-bottom: 14px;">
                     <label class="field-label" style="width: 100%;">Giới tính:</label>
@@ -152,6 +153,14 @@
                         }
                     } else if (this.validity.tooShort) {
                         this.setCustomValidity(`Mật khẩu phải có tối thiểu ${this.minLength} ký tự (hiện có ${this.value.length} ký tự).`);
+                    } else if (this.validity.rangeOverflow) {
+                        if (this.id === 'regBirthday') {
+                            this.setCustomValidity('Ngày sinh không được lớn hơn ngày hiện tại.');
+                        }
+                    } else if (this.validity.rangeUnderflow) {
+                        if (this.id === 'regBirthday') {
+                            this.setCustomValidity('Ngày sinh không hợp lệ.');
+                        }
                     }
                 });
 
@@ -197,6 +206,16 @@
             const gender = document.getElementById('regGender').value;
             const password = document.getElementById('regPassword').value;
             const confirmPassword = document.getElementById('regConfirmPassword').value;
+
+            // Kiểm tra ngày sinh không ở tương lai (theo ngày máy chủ/địa phương)
+            const birthInput = document.getElementById('regBirthday');
+            const maxDate = birthInput.getAttribute('max') || new Date().toLocaleDateString('en-CA');
+            if (birthday > maxDate) {
+                birthInput.setCustomValidity('Ngày sinh không được lớn hơn ngày hiện tại.');
+                birthInput.reportValidity();
+                showRegAlert('Ngày sinh không hợp lệ (không được lớn hơn ngày hiện tại).', 'error');
+                return;
+            }
 
             // Kiểm tra khớp mật khẩu
             if (password !== confirmPassword) {

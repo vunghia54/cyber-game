@@ -50,6 +50,12 @@ if (!$session) {
     jsonResponse(false, 'Phiên chơi đã kết thúc.', ['force_logout' => true]);
 }
 
+// Đồng bộ mã máy hiện tại vào PHP Session nếu thu ngân vừa chuyển máy (UC12)
+if (!empty($session['maMay']) && ($_SESSION['gamer_user']['maMay'] ?? '') !== $session['maMay']) {
+    $_SESSION['gamer_user']['maMay'] = $session['maMay'];
+    $maMay = $session['maMay'];
+}
+
 $donGiaGio = (float)$session['donGiaApDung'];
 $donGiaPhut = $donGiaGio / 60; // Chi phí mỗi phút
 

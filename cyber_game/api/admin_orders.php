@@ -108,57 +108,72 @@ switch ($action) {
         break;
 
     case 'cancel_order':
-        // UC13 Luồng phụ 6a: Hủy đơn & hoàn tiền nếu đã trừ số dư
+        // UC13 Luồng phụ 6a: Hủy đơn & hoàn tiền nếu đã trừ số dư (chặn hủy lặp & bảo vệ Transaction ACID)
         $maDon = trim($_POST['maDon'] ?? '');
         $lyDo = trim($_POST['lyDo'] ?? 'Hết món hoặc khách yêu cầu hủy');
 
-        $stmt = $pdo->prepare("SELECT * FROM DON_DICH_VU WHERE maDon = ?");
-        $stmt->execute([$maDon]);
-        $order = $stmt->fetch();
-
-        if (!$order) {
-            jsonResponse(false, 'Đơn hàng không tồn tại.');
+        if (empty($maDon)) {
+            jsonResponse(false, 'Thiếu mã đơn hàng.');
         }
 
-        if ($order['trangThaiDon'] === 'Đã hoàn thành') {
-            jsonResponse(false, 'Không thể hủy đơn hàng đã hoàn tất.');
-        }
-
-        if ($order['trangThaiDon'] === 'Đã hủy') {
-            jsonResponse(false, 'Đơn hàng này đã được hủy trước đó, không thể hủy lại.');
+        // Đảm bảo có cột lyDoHuy TRƯỚC khi mở Transaction (vì DDL ALTER TABLE trong MySQL sẽ tự implicit commit)
+        $hasLyDoCol = false;
+        try {
+            $checkCol = $pdo->query("SHOW COLUMNS FROM DON_DICH_VU LIKE 'lyDoHuy'");
+            if (!$checkCol->fetch()) {
+                $pdo->exec("ALTER TABLE DON_DICH_VU ADD COLUMN lyDoHuy VARCHAR(255) NULL DEFAULT NULL AFTER trangThaiDon");
+            }
+            $hasLyDoCol = true;
+        } catch (Exception $eCol) {
+            $hasLyDoCol = false;
         }
 
         $pdo->beginTransaction();
         try {
-            // Xác định trạng thái thanh toán mới sau khi hủy/hoàn tiền
-            $newPaymentStatus = ($order['hinhThucThanhToan'] === 'Trừ số dư' && $order['trangThaiThanhToan'] === 'Đã thanh toán') ? 'Đã hoàn tiền' : $order['trangThaiThanhToan'];
+            // Khóa bản ghi đơn hàng bằng FOR UPDATE để ngăn hủy lặp đồng thời (double refund / double restock)
+            $stmt = $pdo->prepare("SELECT * FROM DON_DICH_VU WHERE maDon = ? FOR UPDATE");
+            $stmt->execute([$maDon]);
+            $order = $stmt->fetch();
 
-            // Đảm bảo có cột lyDoHuy
-            try {
-                $checkCol = $pdo->query("SHOW COLUMNS FROM DON_DICH_VU LIKE 'lyDoHuy'");
-                if (!$checkCol->fetch()) {
-                    $pdo->exec("ALTER TABLE DON_DICH_VU ADD COLUMN lyDoHuy VARCHAR(255) NULL DEFAULT NULL AFTER trangThaiDon");
-                }
-                $stmtUp = $pdo->prepare("UPDATE DON_DICH_VU SET trangThaiDon = 'Đã hủy', trangThaiThanhToan = ?, lyDoHuy = ?, maNhanVien = ? WHERE maDon = ?");
-                $stmtUp->execute([$newPaymentStatus, $lyDo, $maNhanVien, $maDon]);
-            } catch (Exception $eCol) {
-                $stmtUp = $pdo->prepare("UPDATE DON_DICH_VU SET trangThaiDon = 'Đã hủy', trangThaiThanhToan = ?, maNhanVien = ? WHERE maDon = ?");
-                $stmtUp->execute([$newPaymentStatus, $maNhanVien, $maDon]);
+            if (!$order) {
+                $pdo->rollBack();
+                jsonResponse(false, 'Đơn hàng không tồn tại.');
             }
 
-            // Hoàn lại số lượng tồn kho
+            if ($order['trangThaiDon'] === 'Đã hoàn thành') {
+                $pdo->rollBack();
+                jsonResponse(false, 'Không thể hủy đơn hàng đã hoàn tất.');
+            }
+
+            if ($order['trangThaiDon'] === 'Đã hủy') {
+                $pdo->rollBack();
+                jsonResponse(false, 'Đơn hàng này đã được hủy trước đó, không thể hủy lặp lại.');
+            }
+
+            $shouldRefund = ($order['hinhThucThanhToan'] === 'Trừ số dư' && $order['trangThaiThanhToan'] === 'Đã thanh toán');
+            $newPayStatus = $shouldRefund ? 'Đã hoàn tiền' : $order['trangThaiThanhToan'];
+
+            if ($hasLyDoCol) {
+                $stmtUp = $pdo->prepare("UPDATE DON_DICH_VU SET trangThaiDon = 'Đã hủy', trangThaiThanhToan = ?, lyDoHuy = ?, maNhanVien = ? WHERE maDon = ?");
+                $stmtUp->execute([$newPayStatus, $lyDo, $maNhanVien, $maDon]);
+            } else {
+                $stmtUp = $pdo->prepare("UPDATE DON_DICH_VU SET trangThaiDon = 'Đã hủy', trangThaiThanhToan = ?, maNhanVien = ? WHERE maDon = ?");
+                $stmtUp->execute([$newPayStatus, $maNhanVien, $maDon]);
+            }
+
+            // Hoàn lại số lượng tồn kho và mở lại trạng thái Còn hàng
             $stmtItems = $pdo->prepare("SELECT maMon, soLuong FROM CHI_TIET_DON_DICH_VU WHERE maDon = ?");
             $stmtItems->execute([$maDon]);
             $items = $stmtItems->fetchAll();
 
-            $stmtRestock = $pdo->prepare("UPDATE MON_DICH_VU SET soLuongTon = soLuongTon + ? WHERE maMon = ?");
+            $stmtRestock = $pdo->prepare("UPDATE MON_DICH_VU SET soLuongTon = soLuongTon + ?, trangThai = 'Còn hàng' WHERE maMon = ?");
             foreach ($items as $it) {
                 $stmtRestock->execute([$it['soLuong'], $it['maMon']]);
             }
 
-            // Nếu đã trừ số dư tài khoản thì hoàn tiền
+            // Nếu đã trừ số dư tài khoản thì hoàn tiền 1 lần duy nhất
             $refunded = false;
-            if ($order['hinhThucThanhToan'] === 'Trừ số dư' && $order['trangThaiThanhToan'] === 'Đã thanh toán') {
+            if ($shouldRefund) {
                 $stmtRefund = $pdo->prepare("UPDATE TAI_KHOAN SET soDu = soDu + ? WHERE maTaiKhoan = ?");
                 $stmtRefund->execute([$order['tongTien'], $order['maTaiKhoan']]);
                 $refunded = true;
@@ -177,7 +192,9 @@ switch ($action) {
             $pdo->commit();
             jsonResponse(true, "Đã hủy đơn hàng #{$maDon} thành công." . ($refunded ? " Đã hoàn lại " . number_format($order['tongTien'], 0, ',', '.') . " VNĐ vào số dư tài khoản khách hàng." : ""));
         } catch (Exception $e) {
-            $pdo->rollBack();
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
             jsonResponse(false, 'Lỗi hủy đơn: ' . $e->getMessage(), null, 500);
         }
         break;

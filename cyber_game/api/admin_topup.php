@@ -53,7 +53,7 @@ switch ($action) {
         $stmtKM = $pdo->prepare("
             SELECT * FROM CHUONG_TRINH_KHUYEN_MAI 
             WHERE trangThai = 'Hoạt động' 
-              AND (CURDATE() BETWEEN ngayBatDau AND ngayKetThuc)
+              AND CURDATE() BETWEEN ngayBatDau AND ngayKetThuc
               AND mucNapToiThieu <= ?
             ORDER BY soTienKhuyenMai DESC LIMIT 1
         ");
@@ -119,7 +119,7 @@ switch ($action) {
         $stmtKM = $pdo->prepare("
             SELECT * FROM CHUONG_TRINH_KHUYEN_MAI 
             WHERE trangThai = 'Hoạt động' 
-              AND (CURDATE() BETWEEN ngayBatDau AND ngayKetThuc)
+              AND CURDATE() BETWEEN ngayBatDau AND ngayKetThuc
               AND mucNapToiThieu <= ?
             ORDER BY soTienKhuyenMai DESC LIMIT 1
         ");

@@ -21,10 +21,10 @@ switch ($action) {
         // Lấy toàn bộ máy kèm trạng thái và phiên đang hoạt động nếu có
         $sql = "
             SELECT mt.*, lm.tenLoai, lm.moTa, bg.maBangGia, bg.donGiaGio,
-                   pc.maPhien, pc.thoiGianBatDau, pc.tongThoiGianPhut,
+                   pc.maPhien, pc.thoiGianBatDau, pc.tongThoiGianPhut, pc.chiPhi as pcChiPhi,
                    tk.maTaiKhoan, tk.tenDangNhap, tk.soDu,
                    kc.hoTen, kc.soDienThoai,
-                   sd.maSuDung, sd.thoiGianBatDau as sdThoiGianBatDau
+                   sd.maSuDung, sd.thoiGianBatDau as sdThoiGianBatDau, sd.thanhTien as sdThanhTien
             FROM MAY_TRAM mt
             JOIN LOAI_MAY lm ON mt.maLoaiMay = lm.maLoaiMay
             JOIN BANG_GIA bg ON mt.maLoaiMay = bg.maLoaiMay
@@ -43,8 +43,15 @@ switch ($action) {
                 $start = new DateTime($s['thoiGianBatDau']);
                 $minutes = max(1, floor(($now->getTimestamp() - $start->getTimestamp()) / 60));
                 $s['phutDaChoi'] = $minutes;
-                $s['chiPhiTamTinh'] = round(($minutes / 60) * $s['donGiaGio']);
-                $s['soDuConLai'] = max(0, $s['soDu'] - $s['chiPhiTamTinh']);
+
+                $sdStart = !empty($s['sdThoiGianBatDau']) ? new DateTime($s['sdThoiGianBatDau']) : $start;
+                $sdMinutes = max(0, floor(($now->getTimestamp() - $sdStart->getTimestamp()) / 60));
+                $sdEstimated = round(($sdMinutes / 60) * $s['donGiaGio']);
+                $alreadyChargedSD = (float)($s['sdThanhTien'] ?? 0);
+                $unbilledDelta = max(0, $sdEstimated - $alreadyChargedSD);
+
+                $s['chiPhiTamTinh'] = (float)($s['pcChiPhi'] ?? 0) + $unbilledDelta;
+                $s['soDuConLai'] = max(0, (float)$s['soDu'] - $unbilledDelta);
                 $s['phutConLai'] = $s['donGiaGio'] > 0 ? floor(($s['soDuConLai'] / $s['donGiaGio']) * 60) : 0;
             } else {
                 $s['phutDaChoi'] = 0;
@@ -203,18 +210,41 @@ switch ($action) {
 
         $pdo->beginTransaction();
         try {
-            // Chốt tiền máy cũ
+            // Khóa dòng sử dụng máy cũ để tránh xung đột đồng thời
+            $stmtLockOld = $pdo->prepare("
+                SELECT sd.*, pc.maTaiKhoan, tk.tenDangNhap
+                FROM CHI_TIET_SU_DUNG_MAY sd
+                JOIN PHIEN_CHOI pc ON sd.maPhien = pc.maPhien
+                JOIN TAI_KHOAN tk ON pc.maTaiKhoan = tk.maTaiKhoan
+                WHERE sd.maSuDung = ? AND sd.thoiGianKetThuc IS NULL AND pc.trangThai = 'Đang hoạt động'
+                FOR UPDATE
+            ");
+            $stmtLockOld->execute([$oldSD['maSuDung']]);
+            $lockedOldSD = $stmtLockOld->fetch();
+            if (!$lockedOldSD) {
+                $pdo->rollBack();
+                jsonResponse(false, "Phiên chơi tại máy {$maMayCu} vừa thay đổi trạng thái. Vui lòng tải lại.");
+            }
+
+            // Chốt tiền máy cũ (chỉ trừ thêm phần chênh lệch chưa trừ theo phút)
             $now = new DateTime();
-            $startOld = new DateTime($oldSD['thoiGianBatDau']);
+            $startOld = new DateTime($lockedOldSD['thoiGianBatDau']);
             $diffMinutes = max(1, round(($now->getTimestamp() - $startOld->getTimestamp()) / 60));
-            $oldCost = round(($diffMinutes / 60) * $oldSD['donGiaApDung']);
+            $alreadyChargedOld = (float)($lockedOldSD['thanhTien'] ?? 0);
+            $oldCost = max($alreadyChargedOld, round(($diffMinutes / 60) * $lockedOldSD['donGiaApDung']));
+            $oldDelta = max(0, $oldCost - $alreadyChargedOld);
 
             $stmtCloseOldSD = $pdo->prepare("
                 UPDATE CHI_TIET_SU_DUNG_MAY 
                 SET thoiGianKetThuc = NOW(), thanhTien = ?
                 WHERE maSuDung = ?
             ");
-            $stmtCloseOldSD->execute([$oldCost, $oldSD['maSuDung']]);
+            $stmtCloseOldSD->execute([$oldCost, $lockedOldSD['maSuDung']]);
+
+            if ($oldDelta > 0) {
+                $pdo->prepare("UPDATE TAI_KHOAN SET soDu = GREATEST(0, soDu - ?) WHERE maTaiKhoan = ?")->execute([$oldDelta, $lockedOldSD['maTaiKhoan']]);
+                $pdo->prepare("UPDATE PHIEN_CHOI SET chiPhi = chiPhi + ? WHERE maPhien = ?")->execute([$oldDelta, $lockedOldSD['maPhien']]);
+            }
 
             // Mở chi tiết sử dụng cho máy mới (giữ nguyên maPhien)
             $maSuDungMoi = generateNextCode($pdo, 'CHI_TIET_SU_DUNG_MAY', 'maSuDung', 'SD', 4);
@@ -222,7 +252,7 @@ switch ($action) {
                 INSERT INTO CHI_TIET_SU_DUNG_MAY (maSuDung, maPhien, maMay, maBangGia, thoiGianBatDau, donGiaApDung, thanhTien)
                 VALUES (?, ?, ?, ?, NOW(), ?, 0)
             ");
-            $stmtInsertNewSD->execute([$maSuDungMoi, $oldSD['maPhien'], $maMayMoi, $destStation['maBangGia'], $destStation['donGiaGio']]);
+            $stmtInsertNewSD->execute([$maSuDungMoi, $lockedOldSD['maPhien'], $maMayMoi, $destStation['maBangGia'], $destStation['donGiaGio']]);
 
             // Cập nhật trạng thái 2 máy
             $stmtFreeOld = $pdo->prepare("UPDATE MAY_TRAM SET trangThai = 'Trống' WHERE maMay = ?");
@@ -236,13 +266,13 @@ switch ($action) {
                 $maNhanVien, 
                 'Chuyển máy', 
                 'PHIEN_CHOI', 
-                $oldSD['maPhien'], 
+                $lockedOldSD['maPhien'], 
                 "Máy cũ: {$maMayCu}", 
-                "Chuyển sang {$maMayMoi} cho tài khoản {$oldSD['tenDangNhap']}"
+                "Chuyển sang {$maMayMoi} cho tài khoản {$lockedOldSD['tenDangNhap']}"
             );
 
             $pdo->commit();
-            jsonResponse(true, "Đã chuyển thành công tài khoản {$oldSD['tenDangNhap']} từ máy {$maMayCu} sang máy {$maMayMoi}!");
+            jsonResponse(true, "Đã chuyển thành công tài khoản {$lockedOldSD['tenDangNhap']} từ máy {$maMayCu} sang máy {$maMayMoi}!");
         } catch (Exception $e) {
             $pdo->rollBack();
             jsonResponse(false, 'Lỗi trong quá trình chuyển máy: ' . $e->getMessage(), null, 500);
@@ -257,26 +287,29 @@ switch ($action) {
             jsonResponse(false, 'Thiếu mã máy.');
         }
 
-        $stmtSD = $pdo->prepare("
-            SELECT sd.*, pc.maPhien, pc.thoiGianBatDau as phienBatDau, pc.chiPhi as phienChiPhi, pc.maTaiKhoan, tk.tenDangNhap 
-            FROM CHI_TIET_SU_DUNG_MAY sd
-            JOIN PHIEN_CHOI pc ON sd.maPhien = pc.maPhien
-            JOIN TAI_KHOAN tk ON pc.maTaiKhoan = tk.maTaiKhoan
-            WHERE sd.maMay = ? AND sd.thoiGianKetThuc IS NULL AND pc.trangThai = 'Đang hoạt động'
-        ");
-        $stmtSD->execute([$maMay]);
-        $sd = $stmtSD->fetch();
-
-        if (!$sd) {
-            jsonResponse(false, "Máy {$maMay} không có phiên chơi nào đang chạy.");
-        }
-
         $pdo->beginTransaction();
         try {
+            $stmtSD = $pdo->prepare("
+                SELECT sd.*, pc.maPhien, pc.thoiGianBatDau as phienBatDau, pc.chiPhi as alreadyDeducted, pc.maTaiKhoan, tk.tenDangNhap 
+                FROM CHI_TIET_SU_DUNG_MAY sd
+                JOIN PHIEN_CHOI pc ON sd.maPhien = pc.maPhien
+                JOIN TAI_KHOAN tk ON pc.maTaiKhoan = tk.maTaiKhoan
+                WHERE sd.maMay = ? AND sd.thoiGianKetThuc IS NULL AND pc.trangThai = 'Đang hoạt động'
+                FOR UPDATE
+            ");
+            $stmtSD->execute([$maMay]);
+            $sd = $stmtSD->fetch();
+
+            if (!$sd) {
+                $pdo->rollBack();
+                jsonResponse(false, "Máy {$maMay} không có phiên chơi nào đang chạy.");
+            }
+
             $now = new DateTime();
             $startSD = new DateTime($sd['thoiGianBatDau']);
             $diffMinutes = max(1, round(($now->getTimestamp() - $startSD->getTimestamp()) / 60));
-            $sdCost = round(($diffMinutes / 60) * $sd['donGiaApDung']);
+            $alreadyChargedSD = (float)($sd['thanhTien'] ?? 0);
+            $sdCost = max($alreadyChargedSD, round(($diffMinutes / 60) * $sd['donGiaApDung']));
 
             $stmtCloseSD = $pdo->prepare("
                 UPDATE CHI_TIET_SU_DUNG_MAY 
@@ -285,10 +318,10 @@ switch ($action) {
             ");
             $stmtCloseSD->execute([$sdCost, $sd['maSuDung']]);
 
-            // Tổng chi phí
+            // Tổng chi phí toàn phiên (gồm cả các chặng trước nếu đã chuyển máy)
             $stmtSum = $pdo->prepare("SELECT SUM(thanhTien) as tongChiPhi FROM CHI_TIET_SU_DUNG_MAY WHERE maPhien = ?");
             $stmtSum->execute([$sd['maPhien']]);
-            $totalCost = $stmtSum->fetch()['tongChiPhi'] ?? 0;
+            $totalCost = (float)($stmtSum->fetch()['tongChiPhi'] ?? 0);
 
             $startPC = new DateTime($sd['phienBatDau']);
             $totalMinutes = max(1, round(($now->getTimestamp() - $startPC->getTimestamp()) / 60));
@@ -300,15 +333,15 @@ switch ($action) {
             ");
             $stmtClosePC->execute([$totalMinutes, $totalCost, $sd['maPhien']]);
 
-            // Trừ phần chênh lệch chi phí còn lại vào số dư tài khoản (tránh trừ trùng lặp với cước đã trừ theo phút)
-            $alreadyDeducted = (float)($sd['phienChiPhi'] ?? 0);
+            // Chỉ trừ phần chênh lệch chi phí còn lại (tránh trừ cước 2 lần vì Heartbeat đã trừ theo phút)
+            $alreadyDeducted = (float)($sd['alreadyDeducted'] ?? 0);
             $remainingDelta = max(0, $totalCost - $alreadyDeducted);
             if ($remainingDelta > 0) {
                 $stmtDeduct = $pdo->prepare("UPDATE TAI_KHOAN SET soDu = GREATEST(0, soDu - ?) WHERE maTaiKhoan = ?");
                 $stmtDeduct->execute([$remainingDelta, $sd['maTaiKhoan']]);
             }
 
-            // Trả máy
+            // Trả máy về trạng thái Trống
             $stmtFree = $pdo->prepare("UPDATE MAY_TRAM SET trangThai = 'Trống' WHERE maMay = ?");
             $stmtFree->execute([$maMay]);
 
@@ -319,7 +352,7 @@ switch ($action) {
                 'PHIEN_CHOI', 
                 $sd['maPhien'], 
                 "Đang chơi tại {$maMay}", 
-                "Thu ngân ngắt phiên tài khoản {$sd['tenDangNhap']}. Thời gian: {$totalMinutes}p, Chi phí: {$totalCost}đ"
+                "Thu ngân ngắt phiên tài khoản {$sd['tenDangNhap']}. Thời gian: {$totalMinutes}p, Chi phí: {$totalCost}đ (Trừ chênh lệch: {$remainingDelta}đ)"
             );
 
             $pdo->commit();

@@ -197,7 +197,7 @@ CREATE TABLE `DON_DICH_VU` (
     `thoiGianDat` DATETIME NOT NULL,
     `tongTien` DECIMAL(18, 2) NOT NULL DEFAULT 0.00,
     `hinhThucThanhToan` VARCHAR(50) NOT NULL DEFAULT 'Trừ số dư', -- Trừ số dư, Tiền mặt
-    `trangThaiThanhToan` VARCHAR(20) NOT NULL DEFAULT 'Đã thanh toán', -- Đã thanh toán, Chưa thanh toán
+    `trangThaiThanhToan` VARCHAR(20) NOT NULL DEFAULT 'Đã thanh toán', -- Đã thanh toán, Chưa thanh toán, Đã hoàn tiền
     `trangThaiDon` VARCHAR(20) NOT NULL DEFAULT 'Chờ xử lý', -- Chờ xử lý, Đang chuẩn bị, Đã hoàn thành, Đã hủy
     `lyDoHuy` VARCHAR(255) NULL DEFAULT NULL,
     PRIMARY KEY (`maDon`),

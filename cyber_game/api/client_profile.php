@@ -79,7 +79,7 @@ switch ($action) {
             jsonResponse(false, 'Địa chỉ email không đúng định dạng.');
         }
 
-        if (!empty($ngaySinh) && (strtotime($ngaySinh) === false || strtotime($ngaySinh) > time())) {
+        if (!empty($ngaySinh) && ($ngaySinh > date('Y-m-d') || strtotime($ngaySinh) === false)) {
             jsonResponse(false, 'Ngày sinh không hợp lệ (không thể chọn ngày ở tương lai).');
         }
 

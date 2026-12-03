@@ -19,7 +19,7 @@ switch ($action) {
         $stmt = $pdo->query("
             SELECT * FROM CHUONG_TRINH_KHUYEN_MAI 
             WHERE trangThai = 'Hoạt động' 
-              AND (CURDATE() BETWEEN ngayBatDau AND ngayKetThuc)
+              AND CURDATE() BETWEEN ngayBatDau AND ngayKetThuc
             ORDER BY mucNapToiThieu ASC
         ");
         $promotions = $stmt->fetchAll();
@@ -49,11 +49,11 @@ switch ($action) {
             jsonResponse(false, 'Mức nạp tiền tối thiểu là 10.000 VNĐ.');
         }
 
-        // Khuyến mãi sự kiện tốt nhất
+        // Khuyến mãi sự kiện tốt nhất còn hiệu lực trong khoảng ngày áp dụng
         $stmtKM = $pdo->prepare("
             SELECT * FROM CHUONG_TRINH_KHUYEN_MAI 
             WHERE trangThai = 'Hoạt động' 
-              AND (CURDATE() BETWEEN ngayBatDau AND ngayKetThuc)
+              AND CURDATE() BETWEEN ngayBatDau AND ngayKetThuc
               AND mucNapToiThieu <= ?
             ORDER BY soTienKhuyenMai DESC LIMIT 1
         ");
@@ -98,11 +98,11 @@ switch ($action) {
             jsonResponse(false, 'Mức nạp tiền tối thiểu là 10.000 VNĐ.');
         }
 
-        // Tìm khuyến mãi tốt nhất áp dụng cho mức nạp này
+        // Tìm khuyến mãi tốt nhất còn hiệu lực áp dụng cho mức nạp này
         $stmtKM = $pdo->prepare("
             SELECT * FROM CHUONG_TRINH_KHUYEN_MAI 
             WHERE trangThai = 'Hoạt động' 
-              AND (CURDATE() BETWEEN ngayBatDau AND ngayKetThuc)
+              AND CURDATE() BETWEEN ngayBatDau AND ngayKetThuc
               AND mucNapToiThieu <= ?
             ORDER BY soTienKhuyenMai DESC LIMIT 1
         ");
@@ -168,21 +168,30 @@ switch ($action) {
             jsonResponse(false, 'Thiếu mã giao dịch.');
         }
 
-        $stmt = $pdo->prepare("
-            SELECT * FROM GIAO_DICH_NAP_TIEN 
-            WHERE maGiaoDich = ? AND maTaiKhoan = ? AND trangThai = 'Đang chờ'
-        ");
-        $stmt->execute([$maGiaoDich, $maTaiKhoan]);
-        $gd = $stmt->fetch();
-
-        if (!$gd) {
-            jsonResponse(false, 'Giao dịch không tồn tại hoặc đã được xử lý/hết hạn.');
-        }
-
-        $totalCredit = (float)$gd['soTienNap'] + (float)$gd['tienKhuyenMai'];
-
         $pdo->beginTransaction();
         try {
+            // Khóa dòng giao dịch bằng FOR UPDATE để chặn xác nhận lặp (double credit)
+            $stmt = $pdo->prepare("
+                SELECT * FROM GIAO_DICH_NAP_TIEN 
+                WHERE maGiaoDich = ? AND maTaiKhoan = ? AND trangThai = 'Đang chờ'
+                FOR UPDATE
+            ");
+            $stmt->execute([$maGiaoDich, $maTaiKhoan]);
+            $gd = $stmt->fetch();
+
+            if (!$gd) {
+                $pdo->rollBack();
+                jsonResponse(false, 'Giao dịch không tồn tại hoặc đã được xử lý/hết hạn.');
+            }
+
+            if (!empty($gd['thoiGianHetHan']) && strtotime($gd['thoiGianHetHan']) < time()) {
+                $pdo->prepare("UPDATE GIAO_DICH_NAP_TIEN SET trangThai = 'Đã hủy' WHERE maGiaoDich = ?")->execute([$maGiaoDich]);
+                $pdo->commit();
+                jsonResponse(false, 'Giao dịch VietQR này đã hết hạn (quá 15 phút). Vui lòng tạo mã nạp mới.');
+            }
+
+            $totalCredit = (float)$gd['soTienNap'] + (float)$gd['tienKhuyenMai'];
+
             // Cộng tiền tài khoản
             $stmtUpTK = $pdo->prepare("UPDATE TAI_KHOAN SET soDu = soDu + ? WHERE maTaiKhoan = ?");
             $stmtUpTK->execute([$totalCredit, $maTaiKhoan]);
@@ -206,7 +215,9 @@ switch ($action) {
                 'tienKhuyenMai' => (float)$gd['tienKhuyenMai']
             ]);
         } catch (Exception $e) {
-            $pdo->rollBack();
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
             jsonResponse(false, 'Lỗi cập nhật số dư: ' . $e->getMessage(), null, 500);
         }
         break;

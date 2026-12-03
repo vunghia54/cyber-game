@@ -1009,6 +1009,11 @@ async function changePassword() {
         return;
     }
 
+    if (newPass.length < 6) {
+        alert('Mật khẩu mới phải có tối thiểu 6 ký tự.');
+        return;
+    }
+
     if (newPass !== confirmPass) {
         alert('Mật khẩu xác nhận không khớp.');
         return;
@@ -1018,6 +1023,7 @@ async function changePassword() {
         const formData = new FormData();
         formData.append('matKhauCu', oldPass);
         formData.append('matKhauMoi', newPass);
+        formData.append('xacNhanMatKhau', confirmPass);
 
         const res = await fetch('api/client_profile.php?action=change_password', {
             method: 'POST',

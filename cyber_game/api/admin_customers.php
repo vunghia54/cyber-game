@@ -111,7 +111,7 @@ switch ($action) {
             jsonResponse(false, 'Địa chỉ email không đúng định dạng.');
         }
 
-        if (!empty($ngaySinh) && (strtotime($ngaySinh) === false || strtotime($ngaySinh) > time())) {
+        if (!empty($ngaySinh) && ($ngaySinh > date('Y-m-d') || strtotime($ngaySinh) === false)) {
             jsonResponse(false, 'Ngày sinh không hợp lệ (không thể chọn ngày ở tương lai).');
         }
 
@@ -181,10 +181,12 @@ switch ($action) {
             // Nếu khóa tài khoản và đang có phiên chơi, tự động kết thúc phiên và đăng xuất (UC9 luồng phụ 4a)
             if ($isLocking) {
                 $stmtActive = $pdo->prepare("
-                    SELECT pc.maPhien, pc.chiPhi as phienChiPhi, sd.maSuDung, sd.maMay, sd.thoiGianBatDau, sd.donGiaApDung 
+                    SELECT pc.maPhien, pc.thoiGianBatDau as phienBatDau, pc.chiPhi as alreadyDeducted,
+                           sd.maSuDung, sd.maMay, sd.thoiGianBatDau, sd.donGiaApDung, sd.thanhTien as sdThanhTien
                     FROM PHIEN_CHOI pc
                     JOIN CHI_TIET_SU_DUNG_MAY sd ON pc.maPhien = sd.maPhien AND sd.thoiGianKetThuc IS NULL
                     WHERE pc.maTaiKhoan = ? AND pc.trangThai = 'Đang hoạt động'
+                    FOR UPDATE
                 ");
                 $stmtActive->execute([$maTaiKhoan]);
                 $active = $stmtActive->fetch();
@@ -193,13 +195,22 @@ switch ($action) {
                     $now = new DateTime();
                     $startSD = new DateTime($active['thoiGianBatDau']);
                     $diffMinutes = max(1, round(($now->getTimestamp() - $startSD->getTimestamp()) / 60));
-                    $sdCost = round(($diffMinutes / 60) * $active['donGiaApDung']);
+                    $sdCost = max((float)$active['sdThanhTien'], round(($diffMinutes / 60) * $active['donGiaApDung']));
 
                     $pdo->prepare("UPDATE CHI_TIET_SU_DUNG_MAY SET thoiGianKetThuc = NOW(), thanhTien = ? WHERE maSuDung = ?")->execute([$sdCost, $active['maSuDung']]);
-                    $pdo->prepare("UPDATE PHIEN_CHOI SET thoiGianKetThuc = NOW(), tongThoiGianPhut = ?, chiPhi = ?, trangThai = 'Đã kết thúc' WHERE maPhien = ?")->execute([$diffMinutes, $sdCost, $active['maPhien']]);
-                    
-                    $alreadyDeducted = (float)($active['phienChiPhi'] ?? 0);
-                    $remainingDelta = max(0, $sdCost - $alreadyDeducted);
+
+                    $stmtSum = $pdo->prepare("SELECT SUM(thanhTien) as tongChiPhi FROM CHI_TIET_SU_DUNG_MAY WHERE maPhien = ?");
+                    $stmtSum->execute([$active['maPhien']]);
+                    $totalCost = (float)($stmtSum->fetch()['tongChiPhi'] ?? $sdCost);
+
+                    $startPC = new DateTime($active['phienBatDau']);
+                    $totalMinutes = max(1, round(($now->getTimestamp() - $startPC->getTimestamp()) / 60));
+
+                    $pdo->prepare("UPDATE PHIEN_CHOI SET thoiGianKetThuc = NOW(), tongThoiGianPhut = ?, chiPhi = ?, trangThai = 'Đã kết thúc' WHERE maPhien = ?")->execute([$totalMinutes, $totalCost, $active['maPhien']]);
+
+                    // Chỉ trừ phần chênh lệch chưa trừ theo phút (tránh trừ cước 2 lần)
+                    $alreadyDeducted = (float)($active['alreadyDeducted'] ?? 0);
+                    $remainingDelta = max(0, $totalCost - $alreadyDeducted);
                     if ($remainingDelta > 0) {
                         $pdo->prepare("UPDATE TAI_KHOAN SET soDu = GREATEST(0, soDu - ?) WHERE maTaiKhoan = ?")->execute([$remainingDelta, $maTaiKhoan]);
                     }

@@ -47,7 +47,7 @@ switch ($action) {
             jsonResponse(false, 'Tài khoản của bạn hiện đang bị khóa. Vui lòng liên hệ quầy thu ngân.');
         }
 
-        // Kiểm tra xem tài khoản có đang có phiên hoạt động hay không
+        // Kiểm tra tài khoản có đang chơi trên máy khác không (chống chen máy - UC2 luồng phụ 5b)
         $stmtActive = $pdo->prepare("
             SELECT pc.maPhien, sd.maMay 
             FROM PHIEN_CHOI pc
@@ -57,12 +57,11 @@ switch ($action) {
         $stmtActive->execute([$user['maTaiKhoan']]);
         $existingSession = $stmtActive->fetch();
 
-        // Chống chen máy: Đang chơi ở máy khác thì chặn tuyệt đối
         if ($existingSession && $existingSession['maMay'] !== $maMay) {
             jsonResponse(false, "Tài khoản của bạn đang có phiên chơi tại máy {$existingSession['maMay']}. Vui lòng đăng xuất trước khi đăng nhập máy mới.");
         }
 
-        // Kiểm tra số dư: Nếu mở phiên mới thì tối thiểu 2.000đ; Nếu kết nối lại phiên cũ thì số dư phải > 0đ
+        // Kiểm tra số dư: mở phiên mới tối thiểu 2.000đ; kết nối lại phiên cũ trên cùng máy cần > 0đ
         if (!$existingSession && $user['soDu'] < 2000) {
             jsonResponse(false, 'Số dư không đủ để mở phiên chơi mới (Tối thiểu 2.000 VNĐ). Vui lòng nạp thêm tiền tại quầy hoặc chọn nạp trực tuyến.');
         } else if ($user['soDu'] <= 0) {
@@ -178,8 +177,16 @@ switch ($action) {
             jsonResponse(false, 'Số điện thoại không đúng định dạng (10-11 chữ số).');
         }
 
-        if (strtotime($ngaySinh) === false || strtotime($ngaySinh) > time()) {
-            jsonResponse(false, 'Ngày sinh không hợp lệ (không thể chọn ngày ở tương lai).');
+        // Kiểm tra ngày sinh hợp lệ và không nằm ở tương lai
+        $birthDateObj = DateTime::createFromFormat('Y-m-d', $ngaySinh);
+        if (!$birthDateObj || $birthDateObj->format('Y-m-d') !== $ngaySinh) {
+            jsonResponse(false, 'Ngày sinh không đúng định dạng hợp lệ.');
+        }
+        if ($ngaySinh > date('Y-m-d')) {
+            jsonResponse(false, 'Ngày sinh không hợp lệ (không được lớn hơn ngày hiện tại).');
+        }
+        if ($ngaySinh < '1900-01-01') {
+            jsonResponse(false, 'Ngày sinh không hợp lệ.');
         }
 
         // Kiểm tra trùng lặp
@@ -248,28 +255,32 @@ switch ($action) {
 
         $pdo->beginTransaction();
         try {
-            // Lấy thông tin phiên hiện tại
-            $stmtPC = $pdo->prepare("SELECT * FROM PHIEN_CHOI WHERE maPhien = ? AND trangThai = 'Đang hoạt động'");
+            // Lấy và khóa dòng phiên hiện tại để tránh chốt trùng lặp
+            $stmtPC = $pdo->prepare("SELECT * FROM PHIEN_CHOI WHERE maPhien = ? AND trangThai = 'Đang hoạt động' FOR UPDATE");
             $stmtPC->execute([$maPhien]);
             $phien = $stmtPC->fetch();
 
             if ($phien) {
-                // Tính thời gian kết thúc của chi tiết sử dụng máy
+                // Tính thời gian kết thúc của chi tiết sử dụng máy hiện tại (luôn lấy máy thật từ CSDL sau khi chuyển máy)
                 $stmtSD = $pdo->prepare("
                     SELECT * FROM CHI_TIET_SU_DUNG_MAY 
                     WHERE maPhien = ? AND thoiGianKetThuc IS NULL 
                     ORDER BY thoiGianBatDau DESC LIMIT 1
+                    FOR UPDATE
                 ");
                 $stmtSD->execute([$maPhien]);
                 $sd = $stmtSD->fetch();
 
                 $totalCost = 0;
+                $actualMaMay = $maMay;
 
                 if ($sd) {
+                    $actualMaMay = $sd['maMay'];
                     $start = new DateTime($sd['thoiGianBatDau']);
                     $now = new DateTime();
                     $diffMinutes = max(1, round(($now->getTimestamp() - $start->getTimestamp()) / 60));
-                    $costSD = round(($diffMinutes / 60) * $sd['donGiaApDung']);
+                    $alreadyChargedSD = (float)($sd['thanhTien'] ?? 0);
+                    $costSD = max($alreadyChargedSD, round(($diffMinutes / 60) * $sd['donGiaApDung']));
 
                     $stmtCloseSD = $pdo->prepare("
                         UPDATE CHI_TIET_SU_DUNG_MAY 
@@ -282,7 +293,7 @@ switch ($action) {
                 // Tính tổng chi phí toàn phiên
                 $stmtSum = $pdo->prepare("SELECT SUM(thanhTien) as tongChiPhi FROM CHI_TIET_SU_DUNG_MAY WHERE maPhien = ?");
                 $stmtSum->execute([$maPhien]);
-                $totalCost = $stmtSum->fetch()['tongChiPhi'] ?? 0;
+                $totalCost = (float)($stmtSum->fetch()['tongChiPhi'] ?? 0);
 
                 $startPC = new DateTime($phien['thoiGianBatDau']);
                 $now = new DateTime();
@@ -304,10 +315,10 @@ switch ($action) {
                     $stmtDeduct->execute([$remainingDelta, $maTaiKhoan]);
                 }
 
-                // Giải phóng máy trạm
-                if ($maMay) {
+                // Giải phóng đúng máy trạm hiện tại (kể cả sau khi Admin chuyển máy)
+                if ($actualMaMay) {
                     $stmtFree = $pdo->prepare("UPDATE MAY_TRAM SET trangThai = 'Trống' WHERE maMay = ?");
-                    $stmtFree->execute([$maMay]);
+                    $stmtFree->execute([$actualMaMay]);
                 }
             }
 
